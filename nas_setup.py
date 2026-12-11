@@ -9,6 +9,7 @@
 import argparse
 import ipaddress
 import json
+import os
 import queue
 import re
 import shlex
@@ -24,6 +25,7 @@ import paramiko
 
 DEFAULT_CONTROL = ""
 LOCAL_PROXY_PORT = 17890
+BUNDLED_IMAGE = "tailscale-image.tar.gz"
 DEFAULT_ROUTES = "10.0.0.0/8,172.16.0.0/16"
 
 PROXY_TEMPLATE = r'''#!/usr/bin/env python3
@@ -141,6 +143,17 @@ def parse_routes(value):
     return routes
 
 
+def find_bundled_image():
+    if getattr(sys, "_MEIPASS", None):
+        path = os.path.join(sys._MEIPASS, BUNDLED_IMAGE)
+        if os.path.exists(path):
+            return path
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), BUNDLED_IMAGE)
+    if os.path.exists(path):
+        return path
+    return None
+
+
 class SSHRunner:
     def __init__(self, host, port, username, password, label):
         self.label = label
@@ -162,6 +175,31 @@ class SSHRunner:
             raise SetupError("%s SSH 认证失败，请检查账号和密码" % label)
         except Exception as exc:
             raise SetupError("%s SSH 连接失败: %s" % (label, exc))
+
+    def upload_file(self, local_path, remote_path, timeout=1800, progress=None):
+        cmd = "cat > " + shlex.quote(remote_path)
+        stdin, stdout, stderr = self.client.exec_command(cmd, timeout=timeout)
+        sent = 0
+        mark = 0
+        try:
+            with open(local_path, "rb") as fh:
+                while True:
+                    chunk = fh.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    stdin.write(chunk)
+                    sent += len(chunk)
+                    if progress and sent >= mark:
+                        progress(sent)
+                        mark += 16 * 1024 * 1024
+            stdin.flush()
+            stdin.channel.shutdown_write()
+        except Exception as exc:
+            raise SetupError("上传镜像失败: %s" % exc)
+        err = stderr.read().decode("utf-8", "replace")
+        rc = stdout.channel.recv_exit_status()
+        if rc != 0:
+            raise SetupError("上传镜像失败: %s" % strip_ansi(err).strip()[:800])
 
     def close(self):
         try:
@@ -305,6 +343,8 @@ def configure(cfg, log):
 
         install_script = r'''
 mkdir -p /volume1/docker/tailscale/state
+mkdir -p /volume1/docker/tailscale/upload
+chmod 777 /volume1/docker/tailscale/upload
 cp /tmp/nas_setup_proxy.py /volume1/docker/tailscale/proxy.py
 chmod 755 /volume1/docker/tailscale/proxy.py
 mkdir -p /usr/local/etc/rc.d
@@ -334,19 +374,50 @@ rm -f /tmp/nas_setup_proxy.py /tmp/nas_setup_hsproxy.sh /tmp/nas_setup_tun.sh
             timeout=30, sudo=True, sudo_password=password,
         )
         if out.strip() == "yes":
-            log("  本地已有镜像，跳过拉取")
+            log("  本地已有镜像，跳过导入/拉取")
         else:
-            log("  本地没有镜像，尝试从 Docker Hub 拉取 ...")
-            rc, out, err = nas.exec(
-                "%s pull tailscale/tailscale" % shlex.quote(docker_path),
-                timeout=900, sudo=True, sudo_password=password,
-            )
-            if rc != 0:
-                raise SetupError(
-                    "docker pull 失败（此 NAS 可能无法访问 Docker Hub）。"
-                    "可先在可联网的 NAS 上执行 docker save，再把镜像传到本机 docker load。\n%s"
-                    % ((out + err).strip()[:1200])
+            bundled = find_bundled_image()
+            if bundled:
+                log("  本地没有镜像，使用内置镜像导入 ...")
+                log("  内置镜像: %s (%.1f MB)" % (os.path.basename(bundled), os.path.getsize(bundled) / 1048576.0))
+                remote_gz = "/volume1/docker/tailscale/upload/tailscale-image.tar.gz"
+                remote_tar = "/volume1/docker/tailscale/upload/tailscale-image.tar"
+                nas.upload_file(
+                    bundled, remote_gz, timeout=1800,
+                    progress=lambda n: log("  已上传 %.0f MB" % (n / 1048576.0)),
                 )
+                log("  上传完成，解压并加载镜像 ...")
+                run_nas(
+                    nas, "gzip -dc %s > %s" % (shlex.quote(remote_gz), shlex.quote(remote_tar)),
+                    log, timeout=600, name="解压内置镜像",
+                )
+                run_nas(
+                    nas, "%s load -i %s" % (shlex.quote(docker_path), shlex.quote(remote_tar)),
+                    log, sudo=True, sudo_password=password, timeout=600, name="docker load",
+                )
+                nas.exec(
+                    "rm -f %s %s" % (shlex.quote(remote_gz), shlex.quote(remote_tar)),
+                    timeout=30, sudo=True, sudo_password=password,
+                )
+                rc, out, err = nas.exec(
+                    "%s image inspect tailscale/tailscale >/dev/null 2>&1 && echo yes || echo no" % shlex.quote(docker_path),
+                    timeout=30, sudo=True, sudo_password=password,
+                )
+                if out.strip() != "yes":
+                    raise SetupError("内置镜像导入后仍未检测到 tailscale/tailscale 镜像")
+                log("  内置镜像导入完成")
+            else:
+                log("  本地没有镜像，尝试从 Docker Hub 拉取 ...")
+                rc, out, err = nas.exec(
+                    "%s pull tailscale/tailscale" % shlex.quote(docker_path),
+                    timeout=900, sudo=True, sudo_password=password,
+                )
+                if rc != 0:
+                    raise SetupError(
+                        "docker pull 失败（此 NAS 可能无法访问 Docker Hub）。"
+                        "可先在可联网的 NAS 上执行 docker save，再把镜像传到本机 docker load。\n%s"
+                        % ((out + err).strip()[:1200])
+                    )
 
         log("创建容器 ...")
         nas.exec("%s rm -f ts" % shlex.quote(docker_path), timeout=300, sudo=True, sudo_password=password)
