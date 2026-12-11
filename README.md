@@ -37,6 +37,7 @@
 
 - 群晖需要安装 Container Manager，并且有 `python3`。
 - 这台 NAS 必须能访问 Headscale 的控制地址（`host:port`），否则程序会在预检查阶段报错。
+- 如果 NAS 访问不了 Docker Hub，程序会在拉取镜像时失败；可以在一台能联网的 NAS 上执行 `docker save tailscale/tailscale -o tailscale-image.tar`，把文件传到目标 NAS 后执行 `docker load -i tailscale-image.tar`。程序检测到本地已有镜像时会跳过拉取。
 - 自动审批需要 Headscale 服务器的 SSH 权限，账号要能直接运行 `headscale`（默认 root）。
 - 程序会重建名为 `ts` 的容器，但 `/volume1/docker/tailscale/state` 会保留，节点身份不会丢。
 - 路径按群晖常见的 `/volume1` 编写；如果 Docker 数据目录在别的卷，需要改源码。

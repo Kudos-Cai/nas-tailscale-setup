@@ -328,16 +328,25 @@ rm -f /tmp/nas_setup_proxy.py /tmp/nas_setup_hsproxy.sh /tmp/nas_setup_tun.sh
             raise SetupError("回环代理启动失败，health=%s\n%s" % (code, (out + err).strip()[:1200]))
         log("  回环代理正常")
 
-        log("拉取/更新 tailscale 镜像 ...")
-        run_nas(
-            nas,
-            "%s pull tailscale/tailscale" % shlex.quote(docker_path),
-            log,
-            sudo=True,
-            sudo_password=password,
-            timeout=900,
-            name="docker pull",
+        log("检查本地 tailscale 镜像 ...")
+        rc, out, err = nas.exec(
+            "%s image inspect tailscale/tailscale >/dev/null 2>&1 && echo yes || echo no" % shlex.quote(docker_path),
+            timeout=30, sudo=True, sudo_password=password,
         )
+        if out.strip() == "yes":
+            log("  本地已有镜像，跳过拉取")
+        else:
+            log("  本地没有镜像，尝试从 Docker Hub 拉取 ...")
+            rc, out, err = nas.exec(
+                "%s pull tailscale/tailscale" % shlex.quote(docker_path),
+                timeout=900, sudo=True, sudo_password=password,
+            )
+            if rc != 0:
+                raise SetupError(
+                    "docker pull 失败（此 NAS 可能无法访问 Docker Hub）。"
+                    "可先在可联网的 NAS 上执行 docker save，再把镜像传到本机 docker load。\n%s"
+                    % ((out + err).strip()[:1200])
+                )
 
         log("创建容器 ...")
         nas.exec("%s rm -f ts" % shlex.quote(docker_path), timeout=300, sudo=True, sudo_password=password)
