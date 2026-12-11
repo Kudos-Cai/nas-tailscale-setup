@@ -5,7 +5,7 @@ a = Analysis(
     ['nas_setup.py'],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=[('tailscale-image.tar.gz', '.')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
